@@ -35,9 +35,10 @@ uniqpick`.
 | `uniqpick/data.py` | discovery, the `Record` type, md5 plus dhash dedupe |
 | `uniqpick/scoring.py` | TF-IDF tags, centred embeddings, `scale01`, aspect distance, `combine` |
 | `uniqpick/select.py` | coverage / kcenter / disparity, greedy walks and the swap pass |
+| `uniqpick/advise.py` | repeat detection and k advice: novelty, coverage gain curve, suggested k |
 | `uniqpick/runstore.py` | `run/` format: `meta.json` plus `distances.npz` |
 | `uniqpick/report.py` | `report.html`, `report.md`, `selection.csv`, `selection.json`, sheets |
-| `uniqpick/cli.py` | argparse, `build_run` (compute), `finish` (pick), one-shot |
+| `uniqpick/cli.py` | argparse entry point: one subparser per mode (`run`, `compute`, `pick`, `advise`), `build_run`, `finish` |
 | `tests/test_pipeline.py` | end to end and unit tests, unittest style |
 
 ## Data flow
@@ -46,7 +47,9 @@ uniqpick`.
 dedupe, parse captions, embed images, build the three pairwise matrices, and
 write `run/meta.json` plus `run/distances.npz`. `pick` (`finish`) loads the run,
 rebuilds only the combined matrix, runs the selection, and renders the report.
-The one-shot form does both and leaves the same run files behind.
+`uniqpick run` does both and leaves the same run files behind. `compute` ends by
+printing the same k advice as `advise` (coverage method, its own `--echo-cut`),
+so the suggested k is knowable straight after a compute.
 
 ## Invariants
 
@@ -65,9 +68,23 @@ Break one of these and the report silently lies.
 - Embeddings are centred by subtracting the corpus mean; raw cosine in a style
   set is 0.83-0.96 and cannot discriminate.
 - The embedding cache key includes the file content md5, not mtime/size.
+- Character identity comes from `character:` caption tags (`captions.CHARACTER_PREFIX`).  An image without one is its own original
+  design, so untagged images are never grouped together; a plain `original` tag
+  never overrides a `character:` tag.  Characters are read from the stored tags at
+  pick time, so they need no run-format change and old runs still load.
+- Creator identity comes from `creator:` caption tags, with booru's leading `@`
+  (`@someartist (some circle)`) still read as a fallback when no `creator:` tag is
+  present.  Creator and `character:` tags both stay in the tag vocabulary; they
+  identify who is in the picture rather than describing the file, so neither is
+  filtered as metadata.
 - Dedupe keeps the highest area copy and the earliest index; degenerate dhash
   values (all zeros or all ones) are never treated as near duplicates.
 - `runstore.RUN_VERSION` must be bumped whenever the stored shape changes.
+- Repeat detection reads `image_dist` directly: a pick is a repeat when it is closer to an
+  earlier pick than `--echo-cut`. Never restate it as clustering, because single linkage
+  chains a whole region and moves the answer by dozens of slots when the cut changes.
+  The variety block is pick-time only, so `advise` and the report always agree and another
+  cut needs no recompute.
 - In the report, only the tags+image view starts open; the single-signal views
   start collapsed. Anchors cannot nest: the card link wraps only the image, and
   the won/lost overlays are sibling links.
@@ -82,7 +99,8 @@ Break one of these and the report silently lies.
   view; tests should not assume all three views exist.
 - `aspect_distance` is `|log2(r1) - log2(r2)|` clipped at 1.0, so a doubling of
   the aspect ratio counts as one full step.
-- The one-shot default output is `<parent>/<name>-uniqpick`; `pick` defaults to
+- The top level is a subcommand list, there is no bare one-shot form: `uniqpick <folders>` is a usage error.
+- The `run` default output is `<parent>/<name>-uniqpick`; `pick` defaults to
   `<run>/k<N>` with a `-kcenter` or `-disparity` suffix for other methods.
 - Contact sheets are 6 columns at 300 px; the thumbnails in `thumbs/` are what
   the report loads.

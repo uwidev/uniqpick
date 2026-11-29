@@ -43,7 +43,7 @@ self-contained: its own `.venv`, no dependency on any other project. Point
 ## Quick start
 
 ```bash
-./run.sh /path/to/images -k 24
+./run.sh run /path/to/images -k 24
 ```
 
 Output goes to `../<folder>-uniqpick/` next to the input; override it with
@@ -67,15 +67,17 @@ does not depend on `k`, so it is worth doing once:
 
 `compute` writes `run/distances.npz` (tag, image and frame-shape matrices) and
 `run/meta.json` (records, captions, duplicates, vocabulary, default weights).
+It also prints the same k advice as `advise` before it exits, so the suggested
+`k` is known without a second command.
 `pick` loads those and only runs the selection and the report. Recompute only
 when the corpus changes, or when you change something that feeds a distance:
 `--model`, `--embeddings`, `--dedupe-hamming`, `--caption-suffix`, `--min-df`
 or `--max-df`. At pick time `--exclude-tag` is cheap because it rebuilds just
 the tag matrix.
 
-The one-shot form leaves the same run files in its output folder, so an old
-output can be picked again. Run folders store absolute image paths, so moving
-the input folder requires a fresh `compute`.
+`uniqpick run` does both steps in one go and leaves the same run files in its
+output folder, so an old output can be picked again. Run folders store absolute
+image paths, so moving the input folder requires a fresh `compute`.
 
 ## What you get
 

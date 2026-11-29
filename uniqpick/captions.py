@@ -44,6 +44,16 @@ META_TAGS = frozenset(
 #: ``rating:safe``.  Matched as a prefix because the value changes.
 META_TAG_PREFIXES = ("rating:", "meta:", "spoiler:")
 
+#: Character identity, e.g. ``character:somechar``.  Unlike the prefixes above it
+#: describes the subject rather than the file, so it is kept in the tags; the
+#: report groups by it and an image without one is its own original design.
+CHARACTER_PREFIX = "character:"
+
+#: Creator identity, e.g. ``creator:someartist``.  Also kept in the tags.  The legacy
+#: form is booru's leading ``@`` (``@someartist (some circle)``); both are read, and
+#: the explicit prefix wins when a caption carries both.
+CREATOR_PREFIX = "creator:"
+
 _WEIGHT_RE = re.compile(r"^\((.*):\s*([0-9]*\.?[0-9]+)\)$", re.DOTALL)
 _ESCAPE_RE = re.compile(r"\\(.)")
 _LITERAL_UNDERSCORE_RE = re.compile(r"(?<!\\)_")
@@ -150,6 +160,38 @@ def load_tags(
             if tag.weight > tags.get(tag.name, 0.0):
                 tags[tag.name] = tag.weight
     return tags
+
+
+def character_names(tags: Mapping[str, float]) -> tuple[str, ...]:
+    """Names carried by ``character:`` tags, e.g. ``character:somechar`` -> somechar.
+
+    Empty for an original design.  Sorted and deduplicated so a repeated tag
+    in two sidecars does not double count.
+    """
+    names = {
+        tag[len(CHARACTER_PREFIX):].strip()
+        for tag in tags
+        if tag.startswith(CHARACTER_PREFIX)
+    }
+    return tuple(sorted(name for name in names if name))
+
+
+def creator_names(tags: Mapping[str, float]) -> tuple[str, ...]:
+    """Creators named by ``creator:`` tags, falling back to a leading ``@``.
+
+    Sorted and deduplicated.  A junk tag such as ``@ @`` names nothing and is
+    ignored.  Empty when the caption does not credit a creator.
+    """
+    explicit = {
+        tag[len(CREATOR_PREFIX):].strip()
+        for tag in tags
+        if tag.startswith(CREATOR_PREFIX)
+    }
+    names = {name for name in explicit if name}
+    if names:
+        return tuple(sorted(names))
+    legacy = {tag[1:].strip() for tag in tags if tag.startswith("@")}
+    return tuple(sorted(name for name in legacy if any(ch.isalnum() for ch in name)))
 
 
 def tag_frequencies(docs: Iterable[Mapping[str, float]]) -> dict[str, int]:

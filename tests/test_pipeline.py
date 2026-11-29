@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -12,8 +13,15 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from uniqpick import cli, runstore
-from uniqpick.captions import META_TAGS, load_tags, parse_tag, split_tags
+from uniqpick import advise, cli, runstore
+from uniqpick.captions import (
+    META_TAGS,
+    character_names,
+    creator_names,
+    load_tags,
+    parse_tag,
+    split_tags,
+)
 from uniqpick.data import Record, dedupe, discover
 from uniqpick.scoring import (
     aspect_bucket,
@@ -23,7 +31,7 @@ from uniqpick.scoring import (
     scale01,
     tag_distance,
 )
-from uniqpick.report import won_against
+from uniqpick.report import character_line, character_rows, creators_of, won_against
 from uniqpick.select import (
     coverage_objective,
     disparity_objective,
@@ -302,6 +310,233 @@ def write_image(path: Path, seed: int) -> None:
     Image.fromarray(array).save(path, "JPEG", quality=95)
 
 
+class CliShapeTests(unittest.TestCase):
+    """The top level is a subcommand list, not a one-shot command."""
+
+    def test_bare_folder_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                cli.main([folder])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_help_lists_every_subcommand(self) -> None:
+        parser = cli.build_parser()
+        actions = [action for action in parser._actions if isinstance(action, argparse._SubParsersAction)]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(list(actions[0].choices), ["run", "compute", "pick", "advise"])
+
+
+def call_cli(argv: list[str]) -> tuple[int, str, str]:
+    """Run the CLI and keep both streams, for the commands that print advice."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = cli.main(argv)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+class AdviseTests(unittest.TestCase):
+    def test_novelty_measures_distance_to_earlier_picks(self) -> None:
+        image = np.array([[0.0, 0.9, 0.2], [0.9, 0.0, 0.8], [0.2, 0.8, 0.0]])
+        novelty = advise.novelty([0, 1, 2], image)
+        self.assertTrue(np.isinf(novelty.nearest[0]))
+        self.assertAlmostEqual(novelty.nearest[1], 0.9)
+        self.assertAlmostEqual(novelty.nearest[2], 0.2)
+        self.assertEqual(int(novelty.source[2]), 0)
+        self.assertIsNone(novelty.repeat_of(0, 0.5))
+        self.assertIsNone(novelty.repeat_of(1, 0.5))
+        self.assertEqual(novelty.repeat_of(2, 0.5), 0)
+
+    def test_coverage_gain_is_the_objective_increment(self) -> None:
+        distance = _random_distance(9, 5)
+        order = select(distance, 9, method="coverage", refine=False).order
+        gain = advise.coverage_gain(distance, order)
+        walk = select_coverage(1.0 - distance, 9)
+        np.testing.assert_allclose(gain, walk.scores, atol=1e-6)
+
+    def test_variety_reports_the_slot_where_a_pick_repeats(self) -> None:
+        # 0 and 5 are the same picture; coverage keeps the near-duplicate for
+        # last, which is exactly the slot the advice has to name.
+        distance = np.full((10, 10), 0.8)
+        np.fill_diagonal(distance, 0.0)
+        distance[0, 5] = distance[5, 0] = 0.02
+        result = advise.variety(distance, distance, "coverage", cut=0.15)
+        self.assertIsNotNone(result)
+        order = select(distance, 10, method="coverage", refine=False).order
+        second = max(order.index(0), order.index(5)) + 1
+        self.assertEqual(result.first_echo[0.15], second)
+        self.assertEqual(result.novel_upto, second - 1)
+        self.assertLessEqual(result.suggested[0], result.suggested[1])
+
+    def test_variety_is_none_without_image_distances(self) -> None:
+        distance = _random_distance(5, 6)
+        self.assertIsNone(advise.variety(distance, None, "coverage"))
+
+    def make_twin_corpus(self, folder: Path) -> Path:
+        source = folder / "imgs"
+        source.mkdir()
+        write_image(source / "a.png", 1)
+        # Same pixels, new file: different md5, zero image distance. Only the
+        # dedupe threshold decides whether the copy survives.
+        Image.open(source / "a.png").save(source / "a_copy.png")
+        for seed in range(2, 7):
+            write_image(source / f"n{seed}.jpg", seed)
+        for path in sorted(source.glob("*.png")) + sorted(source.glob("*.jpg")):
+            caption = "solo, 1girl" if path.stem.startswith("a") else f"tag{path.stem}, solo"
+            path.with_suffix(".txt").write_text(caption, encoding="utf-8")
+        return source
+
+    def test_advise_and_pick_report_repeats(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = self.make_twin_corpus(Path(folder))
+            run = Path(folder) / "run"
+            code, out, err = call_cli(
+                ["compute", str(source), "-o", str(run), "--embeddings", "basic",
+                 "--dedupe-hamming", "-1", "--quiet"]
+            )
+            self.assertEqual(code, 0, err)
+            # Compute ends with the same advice, so k is knowable without a second call.
+            self.assertIn("suggest", out)
+            self.assertIn("repeats", out)
+
+            code, out, _err = call_cli(["advise", str(run)])
+            self.assertEqual(code, 0)
+            self.assertIn("0.15", out)
+            self.assertIn("repeats", out)
+
+            out_dir = Path(folder) / "k7"
+            code, out, err = call_cli(["pick", str(run), "-k", "7", "-o", str(out_dir), "--quiet"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("warning", out)
+
+            payload = json.loads((out_dir / "selection.json").read_text(encoding="utf-8"))
+            repeats = payload["variety"]["repeats"]
+            self.assertTrue(repeats)
+            self.assertIn(0.0, [row["image_distance"] for row in repeats])
+            header = (out_dir / "selection.csv").read_text(encoding="utf-8").splitlines()[0]
+            self.assertIn("nearest_earlier", header)
+            self.assertIn("repeat_of", header)
+            markdown = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("## Variety and k", markdown)
+            self.assertIn("This pick has", markdown)
+            page = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("pill repeat", page)
+            self.assertIn("first repeat at k", page)
+
+    def test_advise_refuses_a_tag_only_run(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = self.make_twin_corpus(Path(folder))
+            run = Path(folder) / "run"
+            code, out, err = call_cli(
+                ["compute", str(source), "-o", str(run), "--embeddings", "none", "--quiet"]
+            )
+            self.assertEqual(code, 0, err)
+            self.assertIn("advise    skipped", out)
+            with self.assertRaises(SystemExit) as caught:
+                call_cli(["advise", str(run)])
+            self.assertIn("no image distances", str(caught.exception))
+
+
+class CreatorTests(unittest.TestCase):
+    def test_creator_prefix_wins_over_a_legacy_at_tag(self) -> None:
+        tags = {"creator:someartist (some circle)": 1.0, "@someone else": 1.0}
+        self.assertEqual(creator_names(tags), ("someartist (some circle)",))
+
+    def test_legacy_at_tags_are_still_read(self) -> None:
+        # The junk "@ @" tag is a booru artefact and names nothing.
+        tags = {"@someartist (some circle)": 1.0, "@ @": 1.0, "solo": 1.0}
+        self.assertEqual(creator_names(tags), ("someartist (some circle)",))
+
+    def test_no_creator_is_empty(self) -> None:
+        self.assertEqual(creator_names({"original": 1.0}), ())
+        self.assertEqual(make_record("a.jpg", "a", 1).creators, ())
+
+    def test_creators_of_collects_every_credited_name(self) -> None:
+        kept = [
+            make_record("a.jpg", "a", 1, {"creator:someartist": 1.0}),
+            make_record("b.jpg", "b", 2, {"@someartist": 1.0, "creator:otherchar": 1.0}),
+            make_record("c.jpg", "c", 3),
+        ]
+        self.assertEqual(creators_of(kept), ["otherchar", "someartist"])
+
+
+class CharacterTests(unittest.TestCase):
+    def test_character_tags_name_the_subject(self) -> None:
+        tags = {"character:somechar": 1.0, "character:otherchar": 1.2, "solo": 1.0}
+        self.assertEqual(character_names(tags), ("otherchar", "somechar"))
+        # A bare prefix names nothing, and an original design has no character tag.
+        self.assertEqual(character_names({"character:": 1.0, "solo": 1.0}), ())
+        self.assertEqual(character_names({"original": 1.0}), ())
+
+    def test_sidecar_character_tag_survives_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "a.jpg"
+            image.write_bytes(b"x")
+            (Path(folder) / "a.txt").write_text(
+                "character:somechar, solo, original, rating:safe", encoding="utf-8"
+            )
+            record = Record(
+                path=image, width=10, height=10, md5="m", dhash=1, tags=load_tags(image)
+            )
+            self.assertEqual(record.characters, ("somechar",))
+            self.assertNotIn("rating:safe", record.tags)
+
+    def test_character_rows_count_group_images_for_every_name(self) -> None:
+        kept = [
+            make_record("a.jpg", "a", 1),
+            make_record("b.jpg", "b", 2, {"character:somechar": 1.0}),
+            make_record("c.jpg", "c", 3, {"character:somechar": 1.0, "character:otherchar": 1.0}),
+        ]
+        rows, originals_total, originals_picked = character_rows(kept, [1, 0])
+        # somechar appears in two images and was picked once; otherchar only in the group image.
+        self.assertEqual(rows, [("somechar", 2, 1), ("otherchar", 1, 0)])
+        # The untagged image is its own original, never grouped with another.
+        self.assertEqual((originals_total, originals_picked), (1, 1))
+
+    def test_character_line_is_silent_without_character_tags(self) -> None:
+        self.assertIsNone(character_line([]))
+        rows = [(f"c{i}", 5, 4 - i // 2) for i in range(7)]
+        line = character_line(rows, limit=5)
+        self.assertIsNotNone(line)
+        self.assertTrue(line.startswith("  characters  c0 4, c1 4"))
+        self.assertIn("+2 more", line)
+
+    def test_pick_prints_and_reports_characters(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "imgs"
+            source.mkdir()
+            captions = [
+                "creator:someartist (some circle), character:somechar, solo, red",
+                "creator:someartist (some circle), character:somechar, duo, green",
+                "creator:someartist (some circle), character:otherchar, solo, blue",
+                "creator:someartist (some circle), original, solo, yellow",
+                "creator:someartist (some circle), original, duo, cyan",
+                "creator:someartist (some circle), original, crowd, magenta",
+            ]
+            for seed, caption in enumerate(captions):
+                write_image(source / f"{seed}.jpg", seed)
+                (source / f"{seed}.txt").write_text(caption, encoding="utf-8")
+
+            run = Path(folder) / "run"
+            code, _out, err = call_cli(
+                ["compute", str(source), "-o", str(run), "--embeddings", "none", "--quiet"]
+            )
+            self.assertEqual(code, 0, err)
+            out_dir = Path(folder) / "k3"
+            code, out, err = call_cli(["pick", str(run), "-k", "3", "-o", str(out_dir)])
+            self.assertEqual(code, 0, err)
+            self.assertIn("  characters  ", out)
+            self.assertIn("somechar", out)
+
+            markdown = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("## Characters", markdown)
+            self.assertIn("| somechar | 2 |", markdown)
+            self.assertIn("3 untagged images count as unique originals", markdown)
+            page = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("<th>character</th>", page)
+            self.assertIn("- creator: someartist (some circle)", markdown)
+            self.assertIn('class="sub">creator: someartist (some circle)', page)
+
+
 class ReportTests(unittest.TestCase):
     def test_won_against_partitions_the_corpus(self) -> None:
         # Every image that is not a pick lost to exactly one pick.
@@ -363,7 +598,7 @@ class CliTests(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
                 code = cli.main(
-                    [str(source), "-k", "2", "--embeddings", "none", "-o", str(out), "--quiet"]
+                    ["run", str(source), "-k", "2", "--embeddings", "none", "-o", str(out), "--quiet"]
                 )
             self.assertEqual(code, 0, stderr.getvalue())
 
@@ -399,7 +634,9 @@ class CliTests(unittest.TestCase):
             (source / "only.txt").write_text("solo", encoding="utf-8")
             out = Path(folder) / "out"
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-                code = cli.main([str(source), "-k", "5", "--embeddings", "none", "-o", str(out), "--quiet"])
+                code = cli.main(
+                    ["run", str(source), "-k", "5", "--embeddings", "none", "-o", str(out), "--quiet"]
+                )
             self.assertEqual(code, 0)
             self.assertEqual(len(list((out / "selected").glob("*.jpg"))), 1)
             payload = json.loads((out / "selection.json").read_text(encoding="utf-8"))
@@ -499,7 +736,7 @@ class TwoStageTests(unittest.TestCase):
             source = self.make_corpus(Path(folder))
             out = Path(folder) / "out"
             code, stderr = self.call(
-                [str(source), "-k", "2", "--embeddings", "none", "-o", str(out), "--quiet"]
+                ["run", str(source), "-k", "2", "--embeddings", "none", "-o", str(out), "--quiet"]
             )
             self.assertEqual(code, 0, stderr)
             self.assertTrue((out / "meta.json").is_file())

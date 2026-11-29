@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .captions import load_tags
+from .captions import character_names, creator_names, load_tags
 from .features import dhash, file_md5, hamming, image_size
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -35,6 +35,16 @@ class Record:
     @property
     def name(self) -> str:
         return self.path.name
+
+    @property
+    def characters(self) -> tuple[str, ...]:
+        """Named characters from the caption; empty means an original design."""
+        return character_names(self.tags)
+
+    @property
+    def creators(self) -> tuple[str, ...]:
+        """Creators credited by the caption; empty when it names none."""
+        return creator_names(self.tags)
 
 
 def discover(

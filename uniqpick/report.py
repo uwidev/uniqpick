@@ -5,13 +5,14 @@ from __future__ import annotations
 import csv
 import html
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .advise import VALUE_SHARE
 from .data import Record
 from .features import open_rgb
 from .scoring import ASPECT_BUCKETS, aspect_bucket
@@ -67,6 +68,11 @@ class ReportContext:
     # How many picks the user asked for; differs from len(selection.order) when
     # the folder held fewer images than requested.
     requested: int = 0
+    # Pick-time variety advice (see advise.py). None when the run has no image
+    # distances; repeats are 1-based (slot, earlier slot, image distance).
+    variety: object | None = None
+    novelty: object | None = None
+    repeats: list[tuple[int, int, float]] = field(default_factory=list)
 
     def views(self) -> list[tuple[str, str, Selection | None, object | None]]:
         """(key, heading, selection, distance) for every available view."""
@@ -159,6 +165,15 @@ def write_csv(ctx: ReportContext, output: Path) -> Path:
     tag_chosen = set(ctx.selection_tag.order) if ctx.selection_tag else set()
     image_chosen = set(ctx.selection_image.order) if ctx.selection_image else set()
     rank_of = {index: rank + 1 for rank, index in enumerate(ctx.selection.order)}
+    repeat_of = {}
+    nearest_earlier = {}
+    if ctx.novelty is not None:
+        for slot, index in enumerate(ctx.selection.order):
+            distance = ctx.novelty.nearest[slot]
+            nearest_earlier[index] = f"{distance:.4f}" if np.isfinite(distance) else ""
+            earlier = ctx.novelty.repeat_of(slot, ctx.variety.cut) if ctx.variety else None
+            if earlier is not None:
+                repeat_of[index] = earlier + 1
     tag_rank = {index: rank + 1 for rank, index in enumerate(ctx.selection_tag.order)} if ctx.selection_tag else {}
     image_rank = {index: rank + 1 for rank, index in enumerate(ctx.selection_image.order)} if ctx.selection_image else {}
     columns = [
@@ -180,6 +195,8 @@ def write_csv(ctx: ReportContext, output: Path) -> Path:
         "aspect_ratio",
         "aspect_bucket",
         "aspect_distance",
+        "nearest_earlier",
+        "repeat_of",
         "tags",
     ]
     with output.open("w", newline="", encoding="utf-8") as handle:
@@ -230,6 +247,8 @@ def write_csv(ctx: ReportContext, output: Path) -> Path:
                         if nearest_pos is not None and ctx.aspect_distance is not None
                         else ""
                     ),
+                    "nearest_earlier": nearest_earlier.get(index, ""),
+                    "repeat_of": f"#{repeat_of[index]}" if index in repeat_of else "",
                     "tags": ", ".join(sorted(record.tags)),
                 }
             )
@@ -262,6 +281,53 @@ def _coverage_rows(ctx: ReportContext, limit: int = 36) -> list[tuple[str, int, 
         if len(rows) >= limit:
             break
     return rows
+
+
+def character_rows(
+    kept: list[Record], order: list[int]
+) -> tuple[list[tuple[str, int, int]], int, int]:
+    """(name, in set, picked) per named character, plus the untagged counts.
+
+    An image without a ``character:`` tag is one unique original, so untagged
+    images are counted but never grouped into a shared bucket.  A group image
+    counts toward every character its caption names.
+    """
+    picked = set(order)
+    totals: dict[str, int] = {}
+    hits: dict[str, int] = {}
+    originals_total = 0
+    originals_picked = 0
+    for index, record in enumerate(kept):
+        names = record.characters
+        if not names:
+            originals_total += 1
+            if index in picked:
+                originals_picked += 1
+            continue
+        for name in names:
+            totals[name] = totals.get(name, 0) + 1
+            if index in picked:
+                hits[name] = hits.get(name, 0) + 1
+    rows = sorted(
+        ((name, total, hits.get(name, 0)) for name, total in totals.items()),
+        key=lambda row: (-row[2], -row[1], row[0]),
+    )
+    return rows, originals_total, originals_picked
+
+
+def character_line(rows: list[tuple[str, int, int]], limit: int = 5) -> str | None:
+    """One console line of pick counts per character, or None for an untagged set."""
+    if not rows:
+        return None
+    parts = [f"{name} {picked}" for name, _total, picked in rows[:limit]]
+    if len(rows) > limit:
+        parts.append(f"+{len(rows) - limit} more")
+    return "  characters  " + ", ".join(parts)
+
+
+def creators_of(kept: list[Record]) -> list[str]:
+    """Creators credited across the kept images, sorted; empty when none are named."""
+    return sorted({name for record in kept for name in record.creators})
 
 
 def _aspect_rows(ctx: ReportContext) -> list[tuple[str, int, int, str]]:
@@ -319,6 +385,54 @@ def _aspect_label(ctx: ReportContext, index: int) -> str:
     return f"{aspect_bucket(ratio)} {ratio:.2f}"
 
 
+def _variety_line(ctx: ReportContext) -> str:
+    variety = ctx.variety
+    echo = variety.first_echo.get(variety.cut)
+    cut = variety.cut
+    if echo is None:
+        return f"- repeat cut: {cut:.2f} image distance, no repeat anywhere in the walk"
+    return (
+        f"- repeat cut: {cut:.2f} image distance (two pictures this close count as the same),"
+        f" first repeat at k={echo}"
+    )
+
+
+def _variety_markdown(ctx: ReportContext) -> list[str]:
+    variety = ctx.variety
+    lines = [
+        "",
+        "## Variety and k",
+        "",
+        f"A pick is a repeat when its image distance to an earlier pick is at most {variety.cut:.2f}. "
+        "That is a definition of the same picture, not a cluster: clustering would chain a whole "
+        "region together and move with the cut.",
+        "",
+        "| cut | first repeat at k |",
+        "|-----|------------------:|",
+    ]
+    for level in variety.cuts:
+        echo = variety.first_echo[level]
+        lines.append(f"| {level:.2f} | {'-' if echo is None else echo} |")
+    if variety.knee is not None:
+        lines += [
+            "",
+            f"Each pick covers at least {VALUE_SHARE:.0%} of an early pick's new area up to "
+            f"k={variety.knee}; after that the walk fills gaps instead of adding distinct pictures.",
+        ]
+    if variety.suggested is not None:
+        low, high = variety.suggested
+        lines += ["", f"Suggested k: {low}..{high}."]
+    if ctx.repeats:
+        count = len(ctx.repeats)
+        noun = "repeat" if count == 1 else "repeats"
+        lines += ["", f"This pick has {count} {noun}:", ""]
+        for slot, earlier, distance in ctx.repeats[:20]:
+            lines.append(f"- slot {slot} repeats slot {earlier} (image distance {distance:.3f})")
+        if len(ctx.repeats) > 20:
+            lines.append(f"- and {len(ctx.repeats) - 20} more")
+    return lines
+
+
 def write_markdown(ctx: ReportContext, output: Path) -> Path:
     total = len(ctx.records)
     kept = len(ctx.kept)
@@ -334,18 +448,36 @@ def write_markdown(ctx: ReportContext, output: Path) -> Path:
         f"image weight {ctx.image_weight:.2f}, aspect weight +{ctx.aspect_weight:.2f}",
         f"- image features: {ctx.backend}, tag vocabulary: {len(ctx.tag_vocab)}",
         f"- duplicate threshold: {ctx.dedupe_hamming} bits (negative disables near-dup checks)",
+    ]
+    if ctx.variety is not None:
+        lines.append(_variety_line(ctx))
+    creators = creators_of(ctx.kept)
+    if creators:
+        lines.append(f"- creator: {', '.join(creators)}")
+    lines += [
         "",
         "## Selection (pick order)",
         "",
-        "| # | file | uniqueness | min dist to previous |",
-        "|---|------|-----------:|---------------------:|",
+        "| # | file | uniqueness | min dist to previous | nearest earlier (image) | repeat of |",
+        "|---|------|-----------:|---------------------:|------------------------:|-----------|",
     ]
     for rank, index in enumerate(ctx.selection.order, start=1):
         record = ctx.kept[index]
+        earlier_text = "-"
+        repeat_text = ""
+        if ctx.novelty is not None:
+            distance = ctx.novelty.nearest[rank - 1]
+            if np.isfinite(distance):
+                earlier_text = f"{distance:.3f}"
+            if ctx.variety is not None and ctx.novelty.repeat_of(rank - 1, ctx.variety.cut) is not None:
+                repeat_text = f"#{ctx.novelty.source[rank - 1] + 1}"
         lines.append(
             f"| {rank} | {record.path.name} | {ctx.uniqueness[index]:.3f} | "
-            f"{ctx.selection.nearest[rank - 1]:.3f} |"
+            f"{ctx.selection.nearest[rank - 1]:.3f} | {earlier_text} | {repeat_text} |"
         )
+
+    if ctx.variety is not None:
+        lines += _variety_markdown(ctx)
 
     rows = _coverage_rows(ctx)
     if rows:
@@ -394,6 +526,29 @@ def write_markdown(ctx: ReportContext, output: Path) -> Path:
                 "",
                 f"{len(small)} images are below {ctx.train_resolution} px on the short side "
                 f"and would be upscaled: {names}{more}",
+            ]
+
+    char_rows, originals_total, originals_picked = character_rows(
+        ctx.kept, ctx.selection.order
+    )
+    if char_rows:
+        lines += [
+            "",
+            "## Characters",
+            "",
+            "`picked` counts picks. A group image counts for every character its "
+            "caption names; an image without a `character:` tag is one unique original.",
+            "",
+            "| character | images | picked |",
+            "|-----------|-------:|-------:|",
+        ]
+        for name, total, hits in char_rows:
+            lines.append(f"| {name} | {total} | {hits} |")
+        if originals_total:
+            lines += [
+                "",
+                f"{originals_total} untagged images count as unique originals "
+                f"({originals_picked} picked).",
             ]
 
     for key, heading, selection, _distance in ctx.views():
@@ -460,6 +615,44 @@ def won_against(
         if limit:
             del items[limit:]
     return groups
+
+
+def _variety_html(ctx: ReportContext) -> str:
+    variety = ctx.variety
+    rows = "".join(
+        f"<tr><td>{level:.2f}</td><td>"
+        f"{'-' if variety.first_echo[level] is None else variety.first_echo[level]}</td></tr>"
+        for level in variety.cuts
+    )
+    extra = ""
+    if variety.knee is not None:
+        extra += (
+            f'<p class="note">Each pick covers at least {VALUE_SHARE:.0%} of an early pick\'s new '
+            f"area up to k={variety.knee}; after that the walk fills gaps instead of adding "
+            "distinct pictures.</p>"
+        )
+    if variety.suggested is not None:
+        low, high = variety.suggested
+        extra += f'<p class="note">Suggested k: <b>{low}..{high}</b>.</p>'
+    repeats = ""
+    if ctx.repeats:
+        items = "".join(
+            f"<tr><td>#{slot}</td><td>#{earlier}</td><td>{distance:.3f}</td></tr>"
+            for slot, earlier, distance in ctx.repeats[:20]
+        )
+        more = f"<p class='note'>and {len(ctx.repeats) - 20} more</p>" if len(ctx.repeats) > 20 else ""
+        repeats = (
+            "<table><thead><tr><th>pick</th><th>repeats pick</th><th>image distance</th></tr></thead>"
+            f"<tbody>{items}</tbody></table>{more}"
+        )
+    return (
+        '<details class="sec"><summary><h2>Variety and k</h2></summary>\n'
+        '<p class="note">A pick is a repeat when its image distance to an earlier pick is at '
+        f"most {variety.cut:.2f}. That is a definition of the same picture, not a cluster: "
+        "clustering would chain a whole region together and move with the cut.</p>"
+        "<table><thead><tr><th>cut</th><th>first repeat at k</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>{extra}{repeats}\n</details>"
+    )
 
 
 def write_html(ctx: ReportContext, names: dict[int, str], output: Path) -> Path:
@@ -538,6 +731,15 @@ def write_html(ctx: ReportContext, names: dict[int, str], output: Path) -> Path:
                 membership = f'<span class="pill shared">in tags+image #{combined_rank[index]}</span>'
             else:
                 membership = '<span class="pill solo">not in tags+image</span>'
+        repeats = ""
+        if view == "combined":
+            for slot, earlier, distance in ctx.repeats:
+                if slot == rank:
+                    repeats = (
+                        f'<span class="pill repeat">repeat #{earlier}'
+                        f' ({fmt(distance)})</span>'
+                    )
+                    break
         body = (
             f'<div class="shot">'
             f'<a class="open" href="{quote(str(record.path))}" target="_blank">'
@@ -547,7 +749,7 @@ def write_html(ctx: ReportContext, names: dict[int, str], output: Path) -> Path:
         )
         figure_html = figure(record, body)
         metrics = (
-            f'<div class="meta">{membership}unique {ctx.uniqueness[index]:.3f}'
+            f'<div class="meta">{repeats}{membership}unique {ctx.uniqueness[index]:.3f}'
             f' <span class="sep">|</span> {tail}'
             f' <span class="sep">|</span> {_aspect_label(ctx, index)}</div>'
             f'<div class="tags">{tag_list(record, scoring_tags)}</div>'
@@ -709,6 +911,31 @@ nothing to balance against. Add more of that shape instead of raising the weight
 <tbody>{aspect_table}</tbody></table>
 {small_html}""",
     )
+    char_rows, originals_total, originals_picked = character_rows(
+        ctx.kept, ctx.selection.order
+    )
+    characters_section = ""
+    if char_rows:
+        char_table = "".join(
+            f"<tr><td>{html.escape(name)}</td><td>{total}</td><td>{hits}</td></tr>"
+            for name, total, hits in char_rows
+        )
+        original_note = (
+            f'<p class="note">{originals_total} images carry no <code>character:</code> tag '
+            f"and count as unique originals ({originals_picked} picked).</p>"
+            if originals_total
+            else ""
+        )
+        characters_section = section(
+            "Characters",
+            f"""<p class="note">Named characters from the captions. A group image counts for
+every character it names, and an image without a <code>character:</code> tag is one
+unique original.</p>
+<table><thead><tr><th>character</th><th>images</th><th>picked</th></tr></thead>
+<tbody>{char_table}</tbody></table>
+{original_note}""",
+            is_open=False,
+        )
     duplicates_section = section(
         "Dropped as duplicates",
         f"""<table><thead><tr><th>file</th><th>reason</th><th>kept instead</th></tr></thead>
@@ -720,6 +947,21 @@ nothing to balance against. Add more of that shape instead of raising the weight
         f"""<p class="note">Hover a card to see the pick it lost to.</p>
 <div class="grid">{rest}</div>""",
     )
+
+    variety_section = _variety_html(ctx) if ctx.variety is not None else ""
+    creators = creators_of(ctx.kept)
+    creator_html = (
+        f'<div class="sub">creator: {html.escape(", ".join(creators))}</div>'
+        if creators
+        else ""
+    )
+    repeat_stat = ""
+    if ctx.variety is not None:
+        echo = ctx.variety.first_echo.get(ctx.variety.cut)
+        repeat_stat = (
+            f'<div class="stat"><b>{"-" if echo is None else echo}</b>'
+            f"<span>first repeat at k</span></div>"
+        )
 
     method_label = ctx.selection.method + (" + swap" if ctx.selection.refined else "")
     picks = list(ctx.selection.order)
@@ -784,6 +1026,7 @@ figcaption {{ padding: 8px 10px 10px; }}
 .pill {{ display: inline-block; font-size: 10px; line-height: 16px; padding: 0 6px; border-radius: 4px; margin-right: 6px; }}
 .pill.shared {{ background: #1d3527; color: #8fe3b0; }}
 .pill.solo {{ background: #38281b; color: #ffc98f; }}
+.pill.repeat {{ background: #3b1f1f; color: #ff9f9f; }}
 .sep {{ color: #3a3a40; }}
 .tags {{ font-size: 11px; color: #8d8d96; max-height: 4.6em; overflow: hidden; }}
 .more {{ color: #5f5f68; }}
@@ -812,6 +1055,7 @@ details.sec[open] > summary h2 {{ border-bottom: 1px solid #2a2a2e; padding-bott
 </style></head><body>
 <h1>uniqpick</h1>
 <div class="sub">{html.escape(', '.join(str(root) for root in ctx.input_roots))}</div>
+{creator_html}
 <div class="stats">
   <div class="stat"><b>{total}</b><span>images found</span></div>
   <div class="stat"><b>{kept}</b><span>after dedupe</span></div>
@@ -820,6 +1064,7 @@ details.sec[open] > summary h2 {{ border-bottom: 1px solid #2a2a2e; padding-bott
   <div class="stat"><b>{closest_pair}</b><span>closest pair</span></div>
   <div class="stat"><b>{ctx.tag_weight:.2f} / {ctx.image_weight:.2f} / +{ctx.aspect_weight:.2f}</b><span>tag / image / aspect</span></div>
   <div class="stat"><b>{ctx.backend}</b><span>image features</span></div>
+  {repeat_stat}
 </div>
 {short_note}<p class="note"><b>lost to</b> on a dim card means that pick already represents the
 image's spot in the corpus: the distance is how far the image sits from it, split into
@@ -837,6 +1082,10 @@ real candidate that did not fit the budget. Hover a pick to see the images it
 {coverage_section}
 
 {aspect_section}
+
+{characters_section}
+
+{variety_section}
 
 {duplicates_section}
 
@@ -872,6 +1121,14 @@ def write_json(ctx: ReportContext, names: dict[int, str], output: Path) -> Path:
             for rank, index in enumerate(selection.order)
         ]
 
+    selected_rows = pick_rows(ctx.selection)
+    if ctx.novelty is not None:
+        repeats = {slot: earlier for slot, earlier, _distance in ctx.repeats}
+        for rank, row in enumerate(selected_rows, start=1):
+            nearest = float(ctx.novelty.nearest[rank - 1])
+            row["nearest_earlier_image"] = round(nearest, 4) if np.isfinite(nearest) else None
+            row["repeat_of"] = repeats.get(rank)
+
     corpus_short, picks_short, small = _size_stats(ctx)
     payload = {
         "method": ctx.selection.method,
@@ -882,7 +1139,7 @@ def write_json(ctx: ReportContext, names: dict[int, str], output: Path) -> Path:
         "aspect_weight": ctx.aspect_weight,
         "train_resolution": ctx.train_resolution,
         "backend": ctx.backend,
-        "selected": pick_rows(ctx.selection),
+        "selected": selected_rows,
         "selections": {
             key: pick_rows(selection)
             for key, _heading, selection, _distance in ctx.views()
@@ -896,6 +1153,24 @@ def write_json(ctx: ReportContext, names: dict[int, str], output: Path) -> Path:
             "short_side": {"corpus": list(corpus_short), "picks": list(picks_short)},
             "below_training_resolution": len(small),
         },
+        "variety": (
+            None
+            if ctx.variety is None
+            else {
+                "cut": ctx.variety.cut,
+                "cuts": list(ctx.variety.cuts),
+                "first_repeat": {
+                    f"{level:.2f}": ctx.variety.first_echo[level] for level in ctx.variety.cuts
+                },
+                "knee": ctx.variety.knee,
+                "novel_upto": ctx.variety.novel_upto,
+                "suggested": list(ctx.variety.suggested) if ctx.variety.suggested else None,
+                "repeats": [
+                    {"pick": slot, "repeats": earlier, "image_distance": round(distance, 4)}
+                    for slot, earlier, distance in ctx.repeats
+                ],
+            }
+        ),
         "duplicates": [
             {
                 "file": record.path.name,
